@@ -49,6 +49,28 @@ Configuration files are loaded and merged from the following directories, from h
 3. `/etc/`
 4. `/usr/share/gamemode/`
 
+### Per-game configuration
+
+In addition to the global configuration, individual clients can opt into a per-game override file. Setting `GAMEMODE_CONFIG=<name>` in a game's
+environment causes the daemon to load `$XDG_CONFIG_HOME/gamemode.d/<name>.ini` (falling back to `~/.config/gamemode.d/<name>.ini`) for that client only.
+
+For example, set the following Steam launch options:
+
+```
+GAMEMODE_CONFIG=eldenring gamemoderun %command%
+```
+
+And create `~/.config/gamemode.d/eldenring.ini` containing:
+
+```ini
+[cpu]
+pin_cores=no
+```
+
+This will disable core pinning for that game while all other clients and all global optimisations behave as configured normally.
+
+The `<name>` may only contain alphanumeric characters, `-` and `_`. Per-game files can only override per-client optimisations; global machine state (governor, split lock mitigation, GPU settings, custom scripts) remains controlled by the main configuration. Currently the only recognised key is `pin_cores` under `[cpu]`, where a value of `no`, `false` or `0` disables core pinning for that client.
+
 ---
 ## Note for Hybrid GPU users
 
