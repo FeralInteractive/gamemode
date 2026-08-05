@@ -45,7 +45,9 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "build-config.h"
 
 #include <assert.h>
+#include <ctype.h>
 #include <fcntl.h>
+#include <ini.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -55,16 +57,28 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <unistd.h>
 
 /**
+ * Per-game override values parsed from $XDG_CONFIG_HOME/gamemode.d/<name>.ini,
+ * selected by a GAMEMODE_CONFIG=<name> variable in the client's environment.
+ * Only per-client optimisation keys are recognised here; global machine state
+ * (governor, splitlock, GPU, scripts) remains owned by the main config.
+ */
+struct GameModeClientOverrides {
+	bool have_pin_cores; /**<Did the file contain a pin_cores key? */
+	char pin_cores[64];  /**<Raw value string: "no", "yes", "0-15", ... */
+};
+
+/**
  * The GameModeClient encapsulates the remote connection, providing a list
  * form to contain the pid and credentials.
  */
 struct GameModeClient {
-	_Atomic int refcount;        /**<Allow outside usage */
-	pid_t pid;                   /**< Process ID */
-	pid_t requester;             /**< Process ID that requested it */
-	struct GameModeClient *next; /**<Next client in the list */
-	char executable[PATH_MAX];   /**<Process executable */
-	time_t timestamp;            /**<When was the client registered */
+	_Atomic int refcount;                     /**<Allow outside usage */
+	pid_t pid;                                /**< Process ID */
+	pid_t requester;                          /**< Process ID that requested it */
+	struct GameModeClient *next;              /**<Next client in the list */
+	char executable[PATH_MAX];                /**<Process executable */
+	time_t timestamp;                         /**<When was the client registered */
+	struct GameModeClientOverrides overrides; /**<Per-game config values */
 };
 
 enum GameModeGovernor {
@@ -115,6 +129,118 @@ struct GameModeContext {
 		pthread_cond_t condition;
 	} reaper;
 };
+
+/**
+ * Search /proc/<pid>/environ for KEY= and copy its value into out.
+ * environ is a sequence of NUL-terminated "KEY=VALUE" strings.
+ * Returns true if found.
+ */
+static bool game_mode_client_env_value(pid_t pid, const char *key, char *out, size_t outlen)
+{
+	char path[64];
+	snprintf(path, sizeof(path), "/proc/%d/environ", pid);
+
+	FILE *f = fopen(path, "re");
+	if (!f)
+		return false;
+
+	bool found = false;
+	size_t keylen = strlen(key);
+	char *entry = NULL;
+	size_t cap = 0;
+
+	while (getdelim(&entry, &cap, '\0', f) != -1) {
+		if (strncmp(entry, key, keylen) == 0 && entry[keylen] == '=') {
+			strncpy(out, entry + keylen + 1, outlen - 1);
+			out[outlen - 1] = '\0';
+			found = true;
+			break;
+		}
+	}
+
+	free(entry);
+	fclose(f);
+	return found;
+}
+
+/**
+ * A per-game config name may only contain [A-Za-z0-9_-]. Anything else
+ * (slashes, dots, etc.) is rejected so the name can never traverse paths.
+ */
+static bool game_mode_config_name_valid(const char *name)
+{
+	if (!name || !name[0] || strlen(name) > 64)
+		return false;
+	for (const char *p = name; *p; p++) {
+		if (!isalnum((unsigned char)*p) && *p != '_' && *p != '-')
+			return false;
+	}
+	return true;
+}
+
+/**
+ * inih callback: record only [cpu] pin_cores, ignore everything else.
+ * Returning 1 continues parsing.
+ */
+static int overrides_ini_handler(void *user, const char *section, const char *name,
+                                 const char *value)
+{
+	struct GameModeClientOverrides *ov = user;
+
+	if (strcmp(section, "cpu") == 0 && strcmp(name, "pin_cores") == 0) {
+		strncpy(ov->pin_cores, value, sizeof(ov->pin_cores) - 1);
+		ov->pin_cores[sizeof(ov->pin_cores) - 1] = '\0';
+		ov->have_pin_cores = true;
+	}
+
+	return 1;
+}
+
+/**
+ * Load $XDG_CONFIG_HOME/gamemode.d/<name>.ini (or ~/.config/gamemode.d/) into ov.
+ * Returns true if the file exists and is parsed.
+ */
+static bool game_mode_load_client_overrides(const char *name, struct GameModeClientOverrides *ov)
+{
+	memset(ov, 0, sizeof(*ov));
+
+	char path[PATH_MAX];
+	const char *xdg = getenv("XDG_CONFIG_HOME");
+	if (xdg) {
+		snprintf(path, sizeof(path), "%s/gamemode.d/%s.ini", xdg, name);
+	} else {
+		const char *home = getenv("HOME");
+		if (!home)
+			return false;
+		snprintf(path, sizeof(path), "%s/.config/gamemode.d/%s.ini", home, name);
+	}
+
+	FILE *f = fopen(path, "re");
+	if (!f) {
+		LOG_MSG("Per-game config [%s]: no file at %s\n", name, path);
+		return false;
+	}
+
+	int err = ini_parse_file(f, overrides_ini_handler, ov);
+	fclose(f);
+
+	if (err) {
+		LOG_ERROR("Per-game config [%s]: parse error on line %d\n", name, err);
+		return false;
+	}
+	return true;
+}
+
+/**
+ * Returns true if a per-game config disables core pinning for this client.
+ * Accepts the same false spellings as the main config.
+ */
+static bool client_pinning_disabled(const struct GameModeClientOverrides *ov)
+{
+	return ov && ov->have_pin_cores &&
+	       (strcmp(ov->pin_cores, "no") == 0 || strcmp(ov->pin_cores, "false") == 0 ||
+	        strcmp(ov->pin_cores, "0") == 0);
+}
 
 static GameModeContext instance = { 0 };
 
@@ -761,7 +887,8 @@ GameModeClient *game_mode_context_lookup_client(GameModeContext *self, pid_t cli
 	return found;
 }
 
-static int game_mode_apply_client_optimisations(GameModeContext *self, pid_t client)
+static int game_mode_apply_client_optimisations(GameModeContext *self, pid_t client,
+                                                const struct GameModeClientOverrides *ov)
 {
 	/* Store current renice and apply */
 	game_mode_apply_renice(self, client, 0 /* expect zero value to start with */);
@@ -772,8 +899,11 @@ static int game_mode_apply_client_optimisations(GameModeContext *self, pid_t cli
 	/* Apply scheduler policies */
 	game_mode_apply_scheduling(self, client);
 
-	/* Apply core pinning */
-	game_mode_apply_core_pinning(self->cpu, client, false);
+	/* Apply core pinning, unless a per-game config disables it for this client */
+	if (client_pinning_disabled(ov))
+		LOG_MSG("Per-game config: core pinning disabled for client %d\n", client);
+	else
+		game_mode_apply_core_pinning(self->cpu, client, false);
 
 	return 0;
 }
@@ -834,6 +964,24 @@ int game_mode_context_register(GameModeContext *self, pid_t client, pid_t reques
 	if (!executable)
 		goto error_cleanup;
 
+	/* Per-game config discovery: an explicit GAMEMODE_CONFIG=<name> in the
+	 * client's environment selects ~/.config/gamemode.d/<name>.ini */
+	struct GameModeClientOverrides ov;
+	memset(&ov, 0, sizeof(ov));
+	{
+		char cfgname[80];
+		if (game_mode_client_env_value(client, "GAMEMODE_CONFIG", cfgname, sizeof(cfgname))) {
+			if (!game_mode_config_name_valid(cfgname)) {
+				LOG_ERROR("Per-game config: invalid name in GAMEMODE_CONFIG, ignored\n");
+			} else if (game_mode_load_client_overrides(cfgname, &ov)) {
+				if (ov.have_pin_cores)
+					LOG_MSG("Per-game config loaded [%s]: pin_cores=%s\n", cfgname, ov.pin_cores);
+				else
+					LOG_MSG("Per-game config loaded [%s]: no overridable keys\n", cfgname);
+			}
+		}
+	}
+
 	/* Check our blacklist and whitelist */
 	if (!config_get_client_whitelisted(self->config, executable)) {
 		LOG_MSG("Client [%s] was rejected (not in whitelist)\n", executable);
@@ -847,7 +995,8 @@ int game_mode_context_register(GameModeContext *self, pid_t client, pid_t reques
 	GameModeClient *cl = game_mode_client_new(client, executable, requester);
 	if (!cl)
 		goto error_cleanup;
-	free(executable); /* we're now done with memory */
+	cl->overrides = ov; /* attach per-game overrides to the client */
+	free(executable);   /* we're now done with memory */
 
 	/* Begin a write lock now to insert our new client at list start */
 	pthread_rwlock_wrlock(&self->rwlock);
@@ -863,7 +1012,7 @@ int game_mode_context_register(GameModeContext *self, pid_t client, pid_t reques
 		game_mode_context_enter(self);
 	}
 
-	game_mode_apply_client_optimisations(self, client);
+	game_mode_apply_client_optimisations(self, client, &cl->overrides);
 
 	/* Unlock now we're done applying optimisations */
 	pthread_rwlock_unlock(&self->rwlock);
@@ -1173,8 +1322,12 @@ static void game_mode_reapply_core_pinning_internal(GameModeContext *self)
 {
 	pthread_rwlock_wrlock(&self->rwlock);
 	if (game_mode_context_num_clients(self)) {
-		for (GameModeClient *cl = self->client; cl; cl = cl->next)
+		for (GameModeClient *cl = self->client; cl; cl = cl->next) {
+			/* Respect per-game configs which disable pinning */
+			if (client_pinning_disabled(&cl->overrides))
+				continue;
 			game_mode_apply_core_pinning(self->cpu, cl->pid, true);
+		}
 	}
 	pthread_rwlock_unlock(&self->rwlock);
 }
@@ -1205,7 +1358,7 @@ static void game_mode_reload_config_internal(GameModeContext *self)
 		game_mode_context_enter(self);
 
 		for (GameModeClient *cl = self->client; cl; cl = cl->next)
-			game_mode_apply_client_optimisations(self, cl->pid);
+			game_mode_apply_client_optimisations(self, cl->pid, &cl->overrides);
 	}
 
 	pthread_rwlock_unlock(&self->rwlock);
