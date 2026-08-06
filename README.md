@@ -51,8 +51,7 @@ Configuration files are loaded and merged from the following directories, from h
 
 ### Per-game configuration
 
-In addition to the global configuration, individual clients can opt into a per-game override file. Setting `GAMEMODE_CONFIG=<name>` in a game's
-environment causes the daemon to load `$XDG_CONFIG_HOME/gamemode.d/<name>.ini` (falling back to `~/.config/gamemode.d/<name>.ini`) for that client only.
+In addition to the global configuration, individual clients can opt into per-game override files. Setting `GAMEMODE_CONFIG=<name>` in a game's environment causes the daemon to load `gamemode.d/<name>.ini` for that client only. Per-game config files are checked in the same locations as the default: `/usr/share/gamemode/gamemode.d/`, `/etc/gamemode.d/`, then `$XDG_CONFIG_HOME/gamemode.d/` (falling back to `~/.config/gamemode.d/`). Values in later files override earlier ones.
 
 For example, set the following Steam launch options:
 
@@ -70,6 +69,8 @@ pin_cores=no
 This will disable core pinning for that game while all other clients and all global optimisations behave as configured normally.
 
 The `<name>` may only contain alphanumeric characters, `-` and `_`. Per-game files can only override per-client optimisations; global machine state (governor, split lock mitigation, GPU settings, custom scripts) remains controlled by the main configuration. Currently the only recognised key is `pin_cores` under `[cpu]`, where a value of `no`, `false` or `0` disables core pinning for that client.
+
+Per-game files are read once, when the client registers; unlike the main configuration files they are not watched for changes, so edits apply to the next game launch.
 
 ---
 ## Note for Hybrid GPU users

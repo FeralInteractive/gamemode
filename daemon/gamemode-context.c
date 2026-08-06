@@ -57,7 +57,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <unistd.h>
 
 /**
- * Per-game override values parsed from $XDG_CONFIG_HOME/gamemode.d/<name>.ini,
+ * Per-game override values parsed from gamemode.d/<name>.ini files,
  * selected by a GAMEMODE_CONFIG=<name> variable in the client's environment.
  * Only per-client optimisation keys are recognised here; global machine state
  * (governor, splitlock, GPU, scripts) remains owned by the main config.
@@ -195,38 +195,59 @@ static int overrides_ini_handler(void *user, const char *section, const char *na
 }
 
 /**
- * Load $XDG_CONFIG_HOME/gamemode.d/<name>.ini (or ~/.config/gamemode.d/) into ov.
- * Returns true if the file exists and is parsed.
+ * Load per-game override files gamemode.d/<name>.ini into ov. The same
+ * locations are searched as for the main config, in ascending priority:
+ * SYSCONFDIR, /etc, then $XDG_CONFIG_HOME (or ~/.config). Each file found
+ * is parsed into the same struct, so values in later files overwrite
+ * earlier ones, matching the main config's merge behaviour.
+ * Returns true if at least one file was loaded.
  */
 static bool game_mode_load_client_overrides(const char *name, struct GameModeClientOverrides *ov)
 {
 	memset(ov, 0, sizeof(*ov));
 
-	char path[PATH_MAX];
+	/* Resolve the user's config dir: $XDG_CONFIG_HOME or ~/.config */
+	char user_path[PATH_MAX] = { 0 };
 	const char *xdg = getenv("XDG_CONFIG_HOME");
-	if (xdg) {
-		snprintf(path, sizeof(path), "%s/gamemode.d/%s.ini", xdg, name);
-	} else {
-		const char *home = getenv("HOME");
-		if (!home)
-			return false;
-		snprintf(path, sizeof(path), "%s/.config/gamemode.d/%s.ini", home, name);
+	const char *home = getenv("HOME");
+	if (xdg)
+		snprintf(user_path, sizeof(user_path), "%s/gamemode.d/%s.ini", xdg, name);
+	else if (home)
+		snprintf(user_path, sizeof(user_path), "%s/.config/gamemode.d/%s.ini", home, name);
+
+	char sys_path[PATH_MAX];
+	char etc_path[PATH_MAX];
+	snprintf(sys_path, sizeof(sys_path), SYSCONFDIR "/gamemode.d/%s.ini", name);
+	snprintf(etc_path, sizeof(etc_path), "/etc/gamemode.d/%s.ini", name);
+
+	/* Ascending priority, matching load_config_files() */
+	const char *paths[] = { sys_path, etc_path, user_path[0] ? user_path : NULL };
+
+	bool loaded = false;
+	for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+		if (!paths[i])
+			continue;
+
+		FILE *f = fopen(paths[i], "re");
+		if (!f)
+			continue;
+
+		int err = ini_parse_file(f, overrides_ini_handler, ov);
+		fclose(f);
+
+		if (err) {
+			LOG_ERROR("Per-game config [%s]: parse error on line %d of %s\n", name, err, paths[i]);
+			continue;
+		}
+
+		LOG_MSG("Per-game config [%s]: loaded %s\n", name, paths[i]);
+		loaded = true;
 	}
 
-	FILE *f = fopen(path, "re");
-	if (!f) {
-		LOG_MSG("Per-game config [%s]: no file at %s\n", name, path);
-		return false;
-	}
+	if (!loaded)
+		LOG_MSG("Per-game config [%s]: no files found\n", name);
 
-	int err = ini_parse_file(f, overrides_ini_handler, ov);
-	fclose(f);
-
-	if (err) {
-		LOG_ERROR("Per-game config [%s]: parse error on line %d\n", name, err);
-		return false;
-	}
-	return true;
+	return loaded;
 }
 
 /**
@@ -963,7 +984,7 @@ int game_mode_context_register(GameModeContext *self, pid_t client, pid_t reques
 		goto error_cleanup;
 
 	/* Per-game config discovery: an explicit GAMEMODE_CONFIG=<name> in the
-	 * client's environment selects ~/.config/gamemode.d/<name>.ini */
+	 * client's environment selects gamemode.d/<name>.ini override files */
 	struct GameModeClientOverrides ov;
 	memset(&ov, 0, sizeof(ov));
 	{
