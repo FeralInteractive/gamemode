@@ -63,8 +63,7 @@ POSSIBILITY OF SUCH DAMAGE.
  * (governor, splitlock, GPU, scripts) remains owned by the main config.
  */
 struct GameModeClientOverrides {
-	bool have_pin_cores; /**<Did the file contain a pin_cores key? */
-	char pin_cores[64];  /**<Raw value string: "no", "yes", "0-15", ... */
+	char pin_cores[64]; /**<Raw value string: "no", "yes", "0-15", ... ("" = key absent) */
 };
 
 /**
@@ -190,7 +189,6 @@ static int overrides_ini_handler(void *user, const char *section, const char *na
 	if (strcmp(section, "cpu") == 0 && strcmp(name, "pin_cores") == 0) {
 		strncpy(ov->pin_cores, value, sizeof(ov->pin_cores) - 1);
 		ov->pin_cores[sizeof(ov->pin_cores) - 1] = '\0';
-		ov->have_pin_cores = true;
 	}
 
 	return 1;
@@ -237,7 +235,7 @@ static bool game_mode_load_client_overrides(const char *name, struct GameModeCli
  */
 static bool client_pinning_disabled(const struct GameModeClientOverrides *ov)
 {
-	return ov && ov->have_pin_cores &&
+	return ov && ov->pin_cores[0] &&
 	       (strcmp(ov->pin_cores, "no") == 0 || strcmp(ov->pin_cores, "false") == 0 ||
 	        strcmp(ov->pin_cores, "0") == 0);
 }
@@ -974,7 +972,7 @@ int game_mode_context_register(GameModeContext *self, pid_t client, pid_t reques
 			if (!game_mode_config_name_valid(cfgname)) {
 				LOG_ERROR("Per-game config: invalid name in GAMEMODE_CONFIG, ignored\n");
 			} else if (game_mode_load_client_overrides(cfgname, &ov)) {
-				if (ov.have_pin_cores)
+				if (ov.pin_cores[0])
 					LOG_MSG("Per-game config loaded [%s]: pin_cores=%s\n", cfgname, ov.pin_cores);
 				else
 					LOG_MSG("Per-game config loaded [%s]: no overridable keys\n", cfgname);
