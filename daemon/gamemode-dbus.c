@@ -832,3 +832,152 @@ void game_mode_destroy_idle_inhibitor(GameModeIdleInhibitor *inhibitor)
 	sd_bus_unrefp(&inhibitor->bus);
 	free(inhibitor);
 }
+
+struct GameModePowerProfileHold {
+	sd_bus *bus;
+	uint32_t cookie;
+	const char *destination;
+	const char *path;
+	const char *interface;
+};
+
+struct PowerProfilesEndpoint {
+	const char *destination;
+	const char *path;
+	const char *interface;
+};
+
+static const struct PowerProfilesEndpoint power_profiles_endpoints[] = {
+	{
+	    "org.freedesktop.UPower.PowerProfiles",
+	    "/org/freedesktop/UPower/PowerProfiles",
+	    "org.freedesktop.UPower.PowerProfiles",
+	},
+	{
+	    "net.hadess.PowerProfiles",
+	    "/net/hadess/PowerProfiles",
+	    "net.hadess.PowerProfiles",
+	},
+};
+
+static bool power_profiles_api_unavailable(const sd_bus_error *error)
+{
+	return sd_bus_error_has_name(error, "org.freedesktop.DBus.Error.ServiceUnknown") ||
+	       sd_bus_error_has_name(error, "org.freedesktop.DBus.Error.NameHasNoOwner") ||
+	       sd_bus_error_has_name(error, "org.freedesktop.DBus.Error.UnknownObject") ||
+	       sd_bus_error_has_name(error, "org.freedesktop.DBus.Error.UnknownInterface") ||
+	       sd_bus_error_has_name(error, "org.freedesktop.DBus.Error.UnknownMethod");
+}
+
+enum GameModePowerProfileHoldResult game_mode_create_power_profile_hold(
+    const char *profile, GameModePowerProfileHold **hold)
+{
+	sd_bus *bus_local = NULL;
+	*hold = NULL;
+
+	int ret = sd_bus_open_system(&bus_local);
+	if (ret < 0) {
+		LOG_ERROR("Could not connect to system bus for power profile hold: %s\n", strerror(-ret));
+		return GAME_MODE_POWER_PROFILE_FAILED;
+	}
+
+	for (size_t i = 0; i < sizeof(power_profiles_endpoints) / sizeof(power_profiles_endpoints[0]);
+	     i++) {
+		const struct PowerProfilesEndpoint *endpoint = &power_profiles_endpoints[i];
+		sd_bus_error error = SD_BUS_ERROR_NULL;
+		sd_bus_message *reply = NULL;
+
+		ret = sd_bus_call_method(bus_local,
+		                         endpoint->destination,
+		                         endpoint->path,
+		                         endpoint->interface,
+		                         "HoldProfile",
+		                         &error,
+		                         &reply,
+		                         "sss",
+		                         profile,
+		                         "GameMode is active",
+		                         "com.feralinteractive.GameMode");
+		if (ret < 0) {
+			bool unavailable = power_profiles_api_unavailable(&error);
+			if (!unavailable) {
+				LOG_ERROR("Failed to hold power profile through %s: %s\n",
+				          endpoint->destination,
+				          error.message ? error.message : strerror(-ret));
+			}
+			sd_bus_message_unref(reply);
+			sd_bus_error_free(&error);
+			if (unavailable)
+				continue;
+
+			sd_bus_close(bus_local);
+			sd_bus_unref(bus_local);
+			return GAME_MODE_POWER_PROFILE_FAILED;
+		}
+
+		uint32_t cookie = 0;
+		ret = sd_bus_message_read(reply, "u", &cookie);
+		sd_bus_message_unref(reply);
+		sd_bus_error_free(&error);
+		if (ret < 0) {
+			LOG_ERROR("Invalid HoldProfile response from %s: %s\n",
+			          endpoint->destination,
+			          strerror(-ret));
+			sd_bus_close(bus_local);
+			sd_bus_unref(bus_local);
+			return GAME_MODE_POWER_PROFILE_FAILED;
+		}
+
+		GameModePowerProfileHold *profile_hold = malloc(sizeof(*profile_hold));
+		if (!profile_hold) {
+			sd_bus_close(bus_local);
+			sd_bus_unref(bus_local);
+			return GAME_MODE_POWER_PROFILE_FAILED;
+		}
+
+		profile_hold->bus = bus_local;
+		profile_hold->cookie = cookie;
+		profile_hold->destination = endpoint->destination;
+		profile_hold->path = endpoint->path;
+		profile_hold->interface = endpoint->interface;
+		*hold = profile_hold;
+		LOG_MSG("Held power profile %s through %s\n", profile, endpoint->destination);
+		return GAME_MODE_POWER_PROFILE_HELD;
+	}
+
+	sd_bus_close(bus_local);
+	sd_bus_unref(bus_local);
+	LOG_MSG("Power profiles D-Bus API unavailable; using platform profile directly\n");
+	return GAME_MODE_POWER_PROFILE_UNAVAILABLE;
+}
+
+void game_mode_destroy_power_profile_hold(GameModePowerProfileHold *hold)
+{
+	if (!hold)
+		return;
+
+	sd_bus_error error = SD_BUS_ERROR_NULL;
+	sd_bus_message *reply = NULL;
+	int ret = sd_bus_call_method(hold->bus,
+	                             hold->destination,
+	                             hold->path,
+	                             hold->interface,
+	                             "ReleaseProfile",
+	                             &error,
+	                             &reply,
+	                             "u",
+	                             hold->cookie);
+	if (ret < 0) {
+		LOG_MSG("Failed to release power profile hold through %s; closing connection: %s\n",
+		        hold->destination,
+		        error.message ? error.message : strerror(-ret));
+	} else {
+		LOG_MSG("Released power profile hold through %s\n", hold->destination);
+	}
+
+	sd_bus_message_unref(reply);
+	sd_bus_error_free(&error);
+	sd_bus_close(hold->bus);
+	sd_bus_unref(hold->bus);
+	free(hold);
+}

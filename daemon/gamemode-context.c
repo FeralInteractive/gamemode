@@ -91,6 +91,7 @@ struct GameModeContext {
 
 	char initial_profile[64];
 	enum GameModeProfile current_profile;
+	GameModePowerProfileHold *profile_hold;
 
 	struct GameModeGPUInfo *stored_gpu; /**<Stored GPU info for the current GPU */
 	struct GameModeGPUInfo *target_gpu; /**<Target GPU info for the current GPU */
@@ -423,26 +424,47 @@ static int game_mode_set_profile(GameModeContext *self, enum GameModeProfile pro
 		return 0;
 	}
 
-	if (!profile_exists()) {
-		LOG_MSG("Setting platform profile unsupported; skipping\n");
-		return 0;
-	}
-
 	const char *prof_str = NULL;
 	char prof_config_str[CONFIG_VALUE_MAX] = { 0 };
 	switch (prof) {
 	case GAME_MODE_PROFILE_DEFAULT:
+		if (self->profile_hold) {
+			game_mode_destroy_power_profile_hold(self->profile_hold);
+			self->profile_hold = NULL;
+			self->current_profile = prof;
+			return 0;
+		}
 		config_get_default_profile(self->config, prof_config_str);
 		prof_str = prof_config_str[0] != '\0' ? prof_config_str : self->initial_profile;
 		break;
 
-	case GAME_MODE_PROFILE_DESIRED:
+	case GAME_MODE_PROFILE_DESIRED: {
 		config_get_desired_profile(self->config, prof_config_str);
 		prof_str = prof_config_str[0] != '\0' ? prof_config_str : "performance";
+
+		char default_profile[CONFIG_VALUE_MAX] = { 0 };
+		config_get_default_profile(self->config, default_profile);
+		if (default_profile[0] == '\0' &&
+		    (strcmp(prof_str, "performance") == 0 || strcmp(prof_str, "power-saver") == 0)) {
+			enum GameModePowerProfileHoldResult result =
+			    game_mode_create_power_profile_hold(prof_str, &self->profile_hold);
+			if (result == GAME_MODE_POWER_PROFILE_HELD) {
+				self->current_profile = prof;
+				return 0;
+			}
+			if (result == GAME_MODE_POWER_PROFILE_FAILED)
+				return -1;
+		}
 		break;
+	}
 
 	default:
 		assert(!"Invalid platform profile requested");
+	}
+
+	if (!profile_exists()) {
+		LOG_MSG("Setting platform profile unsupported; skipping\n");
+		return 0;
 	}
 
 	const char *const exec_args[] = {
