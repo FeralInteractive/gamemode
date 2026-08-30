@@ -260,7 +260,14 @@ static int make_request(DBusConnection *bus, int native, int use_pidfds, const c
 		dbus_message_iter_append_basic(&iter, type, &p);
 	}
 
-	dbus_connection_send_with_reply(bus, msg, &call, -1);
+	// send_with_reply can return TRUE with call == NULL if the connection is
+	// already disconnected, or if the message carries unix fds the transport
+	// cannot send. Blocking on a NULL pending call aborts in libdbus.
+	if (!dbus_connection_send_with_reply(bus, msg, &call, -1) || call == NULL) {
+		dbus_set_error_const(error, DBUS_ERROR_FAILED, "Could not send D-Bus message");
+		return -1;
+	}
+
 	dbus_connection_flush(bus);
 	dbus_message_unref(msg);
 	msg = NULL;

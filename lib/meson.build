@@ -77,3 +77,17 @@ gamemode_dep = declare_dependency(
 libgamemodeauto_dep = declare_dependency(
   link_with: libgamemodeauto,
 )
+
+test_client_dead_bus = executable(
+  'test-client-dead-bus',
+  'test-client-dead-bus.c',
+  dependencies: [
+    dep_dbus,
+  ],
+  link_with: libgamemode,
+)
+
+test(
+  'client does not abort after the session bus fd is closed',
+  test_client_dead_bus,
+)
