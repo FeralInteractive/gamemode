@@ -230,8 +230,17 @@ void game_mode_undo_core_pinning(const GameModeCPUInfo *info, const pid_t client
  * Provides an API interface for using dbus
  */
 typedef struct GameModeIdleInhibitor GameModeIdleInhibitor;
+typedef struct GameModePowerProfileHold GameModePowerProfileHold;
+enum GameModePowerProfileHoldResult {
+	GAME_MODE_POWER_PROFILE_HELD,
+	GAME_MODE_POWER_PROFILE_UNAVAILABLE,
+	GAME_MODE_POWER_PROFILE_FAILED,
+};
 void game_mode_context_loop(GameModeContext *context) __attribute__((noreturn));
 GameModeIdleInhibitor *game_mode_create_idle_inhibitor(void);
 void game_mode_destroy_idle_inhibitor(GameModeIdleInhibitor *inhibitor);
+enum GameModePowerProfileHoldResult game_mode_create_power_profile_hold(
+    const char *profile, GameModePowerProfileHold **hold);
+void game_mode_destroy_power_profile_hold(GameModePowerProfileHold *hold);
 void game_mode_client_registered(pid_t);
 void game_mode_client_unregistered(pid_t);
