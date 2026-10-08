@@ -38,3 +38,22 @@ test(
     gamemoded,
     args: ['-v'],
 )
+
+# Keep this test on a fake bus: it must never change the host's power profile.
+power_profile_tests = executable(
+    'gamemode-power-profile-tests',
+    sources: ['gamemode-dbus.c', 'gamemode-power-profile-tests.c'],
+    c_args: sd_bus_args + ['-ffunction-sections', '-fdata-sections', '-UNDEBUG'],
+    link_args: [
+        '-Wl,--gc-sections',
+        '-Wl,--wrap=sd_bus_open_system',
+        '-Wl,--wrap=sd_bus_close',
+        '-Wl,--wrap=sd_bus_unref',
+        '-Wl,--wrap=sd_bus_call_method',
+        '-Wl,--wrap=sd_bus_message_read',
+        '-Wl,--wrap=sd_bus_message_unref',
+    ],
+    dependencies: [link_daemon_common, sd_bus_dep],
+    include_directories: gamemoded_includes,
+)
+test('power profile hold lifecycle', power_profile_tests)

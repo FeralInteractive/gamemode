@@ -919,10 +919,10 @@ enum GameModePowerProfileHoldResult game_mode_create_power_profile_hold(
 		ret = sd_bus_message_read(reply, "u", &cookie);
 		sd_bus_message_unref(reply);
 		sd_bus_error_free(&error);
-		if (ret < 0) {
+		if (ret <= 0) {
 			LOG_ERROR("Invalid HoldProfile response from %s: %s\n",
 			          endpoint->destination,
-			          strerror(-ret));
+			          ret < 0 ? strerror(-ret) : "missing hold cookie");
 			sd_bus_close(bus_local);
 			sd_bus_unref(bus_local);
 			return GAME_MODE_POWER_PROFILE_FAILED;
