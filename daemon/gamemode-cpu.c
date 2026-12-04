@@ -351,13 +351,16 @@ error_exit:
 	return -1;
 }
 
-static int log_state(char *cpulist, int *pos, const long first, const long last)
+static int log_state(char *cpulist, size_t bufsize, int *pos, const long first, const long last)
 {
 	int ret;
-	if (*pos != 0) {
-		ret = snprintf(cpulist + *pos, ARG_MAX - (size_t)*pos, ",");
+	size_t remaining;
 
-		if (ret < 0 || (size_t)ret >= (ARG_MAX - (size_t)*pos)) {
+	if (*pos != 0) {
+		remaining = (size_t)*pos < bufsize ? bufsize - (size_t)*pos : 0;
+		ret = snprintf(cpulist + *pos, remaining, ",");
+
+		if (ret < 0 || (size_t)ret >= remaining) {
 			LOG_ERROR("snprintf failed, will not apply cpu core parking!\n");
 			return 0;
 		}
@@ -365,12 +368,13 @@ static int log_state(char *cpulist, int *pos, const long first, const long last)
 		*pos += ret;
 	}
 
+	remaining = (size_t)*pos < bufsize ? bufsize - (size_t)*pos : 0;
 	if (first == last)
-		ret = snprintf(cpulist + *pos, ARG_MAX - (size_t)*pos, "%ld", first);
+		ret = snprintf(cpulist + *pos, remaining, "%ld", first);
 	else
-		ret = snprintf(cpulist + *pos, ARG_MAX - (size_t)*pos, "%ld-%ld", first, last);
+		ret = snprintf(cpulist + *pos, remaining, "%ld-%ld", first, last);
 
-	if (ret < 0 || (size_t)ret >= (ARG_MAX - (size_t)*pos)) {
+	if (ret < 0 || (size_t)ret >= remaining) {
 		LOG_ERROR("snprintf failed, will not apply cpu core parking!\n");
 		return 0;
 	}
@@ -386,7 +390,18 @@ int game_mode_park_cpu(const GameModeCPUInfo *info)
 
 	long first = -1, last = -1;
 
-	char cpulist[ARG_MAX];
+	/* On systems where secondary threads have small stacks (musl defaults to
+	 * 128 KiB), the stack-clash probe for the old cpulist[ARG_MAX] frame ran
+	 * off the end of the stack and crashed the daemon before the early return
+	 * above could be reached. Build the list on the heap instead; the string
+	 * is only a few bytes. calloc keeps it a valid empty string if no CPU is
+	 * selected. */
+	size_t bufsize = (size_t)info->num_cpu * 8 + 16;
+	char *cpulist = calloc(bufsize, 1);
+	if (cpulist == NULL) {
+		LOG_ERROR("Could not allocate CPU list\n");
+		return -1;
+	}
 	int pos = 0;
 
 	for (long cpu = 0; cpu < (long)(info->num_cpu); cpu++) {
@@ -398,8 +413,10 @@ int game_mode_park_cpu(const GameModeCPUInfo *info)
 			} else if (last + 1 == cpu) {
 				last = cpu;
 			} else {
-				if (!log_state(cpulist, &pos, first, last))
+				if (!log_state(cpulist, bufsize, &pos, first, last)) {
+					free(cpulist);
 					return 0;
+				}
 
 				first = cpu;
 				last = cpu;
@@ -407,8 +424,10 @@ int game_mode_park_cpu(const GameModeCPUInfo *info)
 		}
 	}
 
-	if (first != -1)
-		log_state(cpulist, &pos, first, last);
+	if (first != -1 && !log_state(cpulist, bufsize, &pos, first, last)) {
+		free(cpulist);
+		return 0;
+	}
 
 	const char *const exec_args[] = {
 		"pkexec", LIBEXECDIR "/cpucorectl", "offline", cpulist, NULL,
@@ -416,6 +435,7 @@ int game_mode_park_cpu(const GameModeCPUInfo *info)
 
 	LOG_MSG("Requesting parking of cores %s\n", cpulist);
 	int ret = run_external_process(exec_args, NULL, -1);
+	free(cpulist);
 	if (ret != 0) {
 		LOG_ERROR("Failed to park cpu cores\n");
 		return ret;
@@ -431,7 +451,13 @@ int game_mode_unpark_cpu(const GameModeCPUInfo *info)
 
 	long first = -1, last = -1;
 
-	char cpulist[ARG_MAX];
+	/* See game_mode_park_cpu(): keep the buffer off small thread stacks. */
+	size_t bufsize = (size_t)info->num_cpu * 8 + 16;
+	char *cpulist = calloc(bufsize, 1);
+	if (cpulist == NULL) {
+		LOG_ERROR("Could not allocate CPU list\n");
+		return -1;
+	}
 	int pos = 0;
 
 	for (long cpu = 0; cpu < (long)(info->num_cpu); cpu++) {
@@ -443,8 +469,10 @@ int game_mode_unpark_cpu(const GameModeCPUInfo *info)
 			} else if (last + 1 == cpu) {
 				last = cpu;
 			} else {
-				if (!log_state(cpulist, &pos, first, last))
+				if (!log_state(cpulist, bufsize, &pos, first, last)) {
+					free(cpulist);
 					return 0;
+				}
 
 				first = cpu;
 				last = cpu;
@@ -452,8 +480,10 @@ int game_mode_unpark_cpu(const GameModeCPUInfo *info)
 		}
 	}
 
-	if (first != -1)
-		log_state(cpulist, &pos, first, last);
+	if (first != -1 && !log_state(cpulist, bufsize, &pos, first, last)) {
+		free(cpulist);
+		return 0;
+	}
 
 	const char *const exec_args[] = {
 		"pkexec", LIBEXECDIR "/cpucorectl", "online", cpulist, NULL,
@@ -461,6 +491,7 @@ int game_mode_unpark_cpu(const GameModeCPUInfo *info)
 
 	LOG_MSG("Requesting unparking of cores %s\n", cpulist);
 	int ret = run_external_process(exec_args, NULL, -1);
+	free(cpulist);
 	if (ret != 0) {
 		LOG_ERROR("Failed to unpark cpu cores\n");
 		return ret;
