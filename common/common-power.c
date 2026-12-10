@@ -92,11 +92,13 @@ static bool read_file_in_dir(const char *dir, const char *file, char *dest, size
 static bool get_energy_uj(const char *rapl_name, uint32_t *energy_uj)
 {
 	glob_t glo = { 0 };
+	bool ok = false;
 	static const char *path = "/sys/class/powercap/intel-rapl/intel-rapl:0/intel-rapl:0:*";
 
 	/* Assert some sanity on this glob */
 	if (glob(path, GLOB_NOSORT, NULL, &glo) != 0) {
 		LOG_ERROR("glob failed for RAPL paths: (%s)\n", strerror(errno));
+		globfree(&glo);
 		return false;
 	}
 
@@ -117,7 +119,7 @@ static bool get_energy_uj(const char *rapl_name, uint32_t *energy_uj)
 	for (size_t i = 0; i < glo.gl_pathc; i++) {
 		char name[32];
 		if (!read_file_in_dir(glo.gl_pathv[i], "name", name, sizeof(name))) {
-			return false;
+			continue;
 		}
 
 		/* We're searching for the directory where the file named "name"
@@ -128,19 +130,19 @@ static bool get_energy_uj(const char *rapl_name, uint32_t *energy_uj)
 
 		char energy_uj_str[32];
 		if (!read_file_in_dir(glo.gl_pathv[i], "energy_uj", energy_uj_str, sizeof(energy_uj_str))) {
-			return false;
+			break;
 		}
 
 		char *end = NULL;
 		long long energy_uj_ll = strtoll(energy_uj_str, &end, 10);
 		if (end == energy_uj_str) {
 			LOG_ERROR("Invalid energy_uj contents: %s\n", energy_uj_str);
-			return false;
+			break;
 		}
 
 		if (energy_uj_ll < 0) {
 			LOG_ERROR("Value of energy_uj is out of expected bounds: %lld\n", energy_uj_ll);
-			return false;
+			break;
 		}
 
 		/* Go ahead and clamp to 32 bits.  We assume 32 bits later when
@@ -148,15 +150,16 @@ static bool get_energy_uj(const char *rapl_name, uint32_t *energy_uj)
 		 * kernel's turbostat utility does so it's probably right.
 		 */
 		*energy_uj = (uint32_t)energy_uj_ll;
-		return true;
+		ok = true;
+		break;
 	}
 
-	/* If we got here then the CPU and Kernel support RAPL and all our file
-	 * access has succeeded but we failed to find an entry with the right
-	 * name.  This most likely means we're asking for "uncore" but are on a
-	 * machine that doesn't have an integrated GPU.
+	/* Not found, or reading the matching entry failed. Not finding an entry
+	 * most likely means we're asking for "uncore" but are on a machine that
+	 * doesn't have an integrated GPU.
 	 */
-	return false;
+	globfree(&glo);
+	return ok;
 }
 
 bool get_cpu_energy_uj(uint32_t *energy_uj)
