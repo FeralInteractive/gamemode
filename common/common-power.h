@@ -43,3 +43,20 @@ bool get_cpu_energy_uj(uint32_t *energy_uj);
  * Get the amount of energy used to date by the integrated GPU in microjoules
  */
 bool get_igpu_energy_uj(uint32_t *energy_uj);
+
+/**
+ * Snapshot of the integrated GPU's idle residency and package power limit throttle state,
+ * read from the i915 or xe driver's world-readable sysfs files.
+ */
+struct igpu_throttle_sample {
+	uint64_t idle_ms;           /* cumulative GT idle (RC6) residency */
+	uint64_t time_ms;           /* CLOCK_MONOTONIC when sampled */
+	bool pl1_throttled;         /* GT frequency currently limited by the package PL1 power limit */
+	uint64_t suspended_time_ms; /* cumulative runtime-suspended time of the GPU */
+	bool suspended;             /* GPU runtime-suspended; idle_ms and pl1_throttled are not valid */
+};
+
+/**
+ * Read an iGPU throttle sample. Returns false if no Intel iGPU with these files exists.
+ */
+bool get_igpu_throttle_sample(struct igpu_throttle_sample *sample);

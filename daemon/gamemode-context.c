@@ -102,6 +102,15 @@ struct GameModeContext {
 	bool igpu_optimization_enabled;
 	uint32_t last_cpu_energy_uj;
 	uint32_t last_igpu_energy_uj;
+	bool igpu_use_throttle; /* use GT busy + PL1 throttle instead of RAPL energy */
+	struct igpu_throttle_sample last_igpu_sample;
+	bool igpu_power_starved;      /* hysteresis state for the throttle method */
+	uint64_t igpu_flip_since_ms;  /* when samples started pointing to the other state, or 0 */
+	uint64_t igpu_leave_dwell_ms; /* how long the GPU must be idle-ish to leave the starved state */
+	uint64_t igpu_last_leave_ms;  /* when the starved state was last left, or 0 */
+	unsigned igpu_read_failures;  /* consecutive failed reads of the throttle data */
+	unsigned igpu_idle_intervals; /* consecutive intervals the awake GPU was (nearly) idle */
+	bool igpu_throttle_verified;  /* the throttle data has been read while the GPU was awake */
 
 	long initial_split_lock_mitigate;
 
@@ -470,11 +479,31 @@ static void game_mode_enable_igpu_optimization(GameModeContext *self)
 	 * short-circuit if the config file specifies an invalid threshold
 	 * and we want to disable the iGPU heuristic.
 	 */
-	if (threshold < 10000 && get_cpu_energy_uj(&self->last_cpu_energy_uj) &&
+	if (threshold >= 10000)
+		return;
+
+	self->igpu_power_starved = false;
+	self->igpu_flip_since_ms = 0;
+	self->igpu_leave_dwell_ms = 10000;
+	self->igpu_last_leave_ms = 0;
+	self->igpu_read_failures = 0;
+	self->igpu_idle_intervals = 0;
+	if (get_igpu_throttle_sample(&self->last_igpu_sample)) {
+		self->igpu_throttle_verified = !self->last_igpu_sample.suspended;
+		LOG_MSG(
+		    "Found iGPU busy and power limit throttle data. "
+		    "Enabling the integrated GPU optimization (igpu_power_threshold is not used)\n");
+		self->igpu_use_throttle = true;
+		self->igpu_optimization_enabled = true;
+		return;
+	}
+	self->igpu_use_throttle = false;
+
+	if (get_cpu_energy_uj(&self->last_cpu_energy_uj) &&
 	    get_igpu_energy_uj(&self->last_igpu_energy_uj)) {
 		LOG_MSG(
 		    "Successfully queried power data for the CPU and iGPU. "
-		    "Enabling the integrated GPU optimization");
+		    "Enabling the integrated GPU optimization\n");
 		self->igpu_optimization_enabled = true;
 	}
 }
@@ -494,6 +523,109 @@ static void game_mode_check_igpu_energy(GameModeContext *self)
 
 	if (!self->igpu_optimization_enabled)
 		goto unlock;
+
+	if (self->igpu_use_throttle) {
+		/* The iGPU shares the package power limit with the CPU cores. If the GPU is busy
+		 * while its clock is held back by PL1, the CPU is taking budget the GPU needs:
+		 * switch to the iGPU governor. Switch back only once the GPU is no longer busy
+		 * (the game has become CPU-bound). PL1 clearing is not a reason to switch back,
+		 * since the iGPU governor itself is what usually clears it. Switching back soon
+		 * after the previous switch back doubles the time needed for the next one, so a
+		 * game near the CPU/GPU balance point settles on the iGPU governor.
+		 */
+		struct timespec ts;
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+		uint64_t now_ms = (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+
+		/* Reading the counters keeps an awake GPU from autosuspending. Once it has been
+		 * idle for a while, sample less often than the usual runtime PM autosuspend delay. */
+		if (self->igpu_idle_intervals >= 3 && now_ms - self->last_igpu_sample.time_ms < 14000)
+			goto unlock;
+
+		/* After repeated read failures, only retry every third tick */
+		if (self->igpu_read_failures >= 3 && ++self->igpu_read_failures % 3 != 0)
+			goto unlock;
+
+		struct igpu_throttle_sample now;
+		if (!get_igpu_throttle_sample(&now)) {
+			if (self->igpu_read_failures < 3 && ++self->igpu_read_failures < 3)
+				goto unlock;
+			/* Chosen from a sample of a suspended GPU and never usable: use RAPL instead */
+			if (!self->igpu_throttle_verified) {
+				LOG_MSG("iGPU throttle data is not readable, trying RAPL instead\n");
+				self->igpu_use_throttle = false;
+				self->igpu_optimization_enabled = get_cpu_energy_uj(&self->last_cpu_energy_uj) &&
+				                                  get_igpu_energy_uj(&self->last_igpu_energy_uj);
+				goto unlock;
+			}
+			if (self->igpu_read_failures == 3)
+				LOG_ERROR("Failed to get iGPU throttle data\n");
+			self->igpu_power_starved = false;
+			self->igpu_flip_since_ms = 0;
+			game_mode_set_governor(self, GAME_MODE_GOVERNOR_DESIRED);
+			goto unlock;
+		}
+		if (!now.suspended) {
+			self->igpu_read_failures = 0;
+			self->igpu_throttle_verified = true;
+		}
+		struct igpu_throttle_sample last = self->last_igpu_sample;
+		/* Too short an interval to measure (first tick after enable): keep the old sample */
+		if (now.time_ms >= last.time_ms && now.time_ms - last.time_ms < 2500)
+			goto unlock;
+		self->last_igpu_sample = now;
+
+		/* Counter went backwards (GT reset, counter wrap): skip this interval */
+		if (now.time_ms <= last.time_ms || now.suspended_time_ms < last.suspended_time_ms ||
+		    (!now.suspended && !last.suspended && now.idle_ms < last.idle_ms)) {
+			self->igpu_flip_since_ms = 0;
+			self->igpu_idle_intervals = 0;
+			goto unlock;
+		}
+
+		bool starved, relieved;
+		if (now.suspended || last.suspended) {
+			/* No idle counter across a suspend, but the GPU was not saturated */
+			starved = false;
+			relieved = true;
+		} else {
+			uint64_t dt = now.time_ms - last.time_ms;
+			/* Time spent runtime-suspended counts as idle */
+			uint64_t didle =
+			    (now.idle_ms - last.idle_ms) + (now.suspended_time_ms - last.suspended_time_ms);
+			double busy = didle >= dt ? 0.0 : 1.0 - (double)didle / (double)dt;
+			/* PL1 is an instantaneous status bit: accept it from either end of the interval */
+			starved = busy >= 0.85 && (now.pl1_throttled || last.pl1_throttled);
+			relieved = busy < 0.60;
+			self->igpu_idle_intervals = busy < 0.05 ? self->igpu_idle_intervals + 1 : 0;
+		}
+
+		bool flip = self->igpu_power_starved ? relieved : starved;
+		uint64_t dwell_ms = self->igpu_power_starved ? self->igpu_leave_dwell_ms : 5000;
+		if (!flip)
+			self->igpu_flip_since_ms = 0;
+		else if (self->igpu_flip_since_ms == 0)
+			self->igpu_flip_since_ms = now.time_ms;
+		/* Half a second of slack so that reaper wakeup jitter does not add a sample */
+		if (flip && now.time_ms - self->igpu_flip_since_ms + 500 >= dwell_ms) {
+			if (self->igpu_power_starved) {
+				self->igpu_last_leave_ms = now.time_ms;
+			} else if (self->igpu_last_leave_ms != 0 &&
+			           now.time_ms - self->igpu_last_leave_ms < 300000) {
+				if (self->igpu_leave_dwell_ms < 320000)
+					self->igpu_leave_dwell_ms *= 2;
+			} else {
+				self->igpu_leave_dwell_ms = 10000;
+			}
+			self->igpu_power_starved = !self->igpu_power_starved;
+			self->igpu_flip_since_ms = 0;
+		}
+
+		game_mode_set_governor(self,
+		                       self->igpu_power_starved ? GAME_MODE_GOVERNOR_IGPU_DESIRED
+		                                                : GAME_MODE_GOVERNOR_DESIRED);
+		goto unlock;
+	}
 
 	uint32_t cpu_energy_uj, igpu_energy_uj;
 	if (!get_cpu_energy_uj(&cpu_energy_uj) || !get_igpu_energy_uj(&igpu_energy_uj)) {

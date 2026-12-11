@@ -767,13 +767,15 @@ float config_get_igpu_power_threshold(GameModeConfig *self)
 {
 	float value = 0;
 	memcpy_locked_config(self, &value, &self->values.igpu_power_threshold, sizeof(float));
-	/* Validate the threshold value */
-	if (isnan(value) || value < 0) {
+	/* Validate the threshold value; a negative value disables the iGPU check */
+	if (isnan(value)) {
 		LOG_ONCE(ERROR,
 		         "Configured iGPU power threshold value '%f' is invalid, ignoring iGPU default "
 		         "governor.\n",
 		         value);
-		value = FP_INFINITE;
+		value = INFINITY;
+	} else if (signbit(value)) {
+		value = INFINITY;
 	}
 	return value;
 }
