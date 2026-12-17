@@ -815,7 +815,7 @@ long config_get_ioprio_value(GameModeConfig *self)
 
 	/* account for special string values */
 	if (0 == strncmp(ioprio_value, "off", sizeof(self->values.ioprio)))
-		value = IOPRIO_DONT_SET;
+		return IOPRIO_DONT_SET;
 	else if (0 == strncmp(ioprio_value, "default", sizeof(self->values.ioprio)))
 		value = IOPRIO_RESET_DEFAULT;
 	else
