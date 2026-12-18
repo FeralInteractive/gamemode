@@ -112,6 +112,7 @@ static int walk_sysfs(char *cpulist, char **buf, size_t *buflen, GameModeCPUInfo
 	long from, to;
 
 	cpu_set_t *freq_cores = CPU_ALLOC(info->num_cpu);
+	CPU_ZERO_S(CPU_ALLOC_SIZE(info->num_cpu), freq_cores);
 
 	char *list = cpulist;
 	while ((list = parse_cpulist(list, &from, &to))) {
