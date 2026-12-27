@@ -37,6 +37,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "common-helpers.h"
 #include "common-logging.h"
 #include "common-profile.h"
+#include "common-splitlock.h"
 
 #include "gamemode.h"
 #include "gamemode-config.h"
@@ -410,6 +411,42 @@ static int run_platform_profile_tests(struct GameModeConfig *config)
 		LOG_ERROR("Platform profile was not set back to %s (was actually %s)!\n",
 		          defaultprof,
 		          currentprof);
+		return -1;
+	}
+
+	return 0;
+}
+
+/* Check the split lock mitigation gets disabled and restored */
+static int run_splitlock_tests(struct GameModeConfig *config)
+{
+	if (!config_get_disable_splitlock(config))
+		return 1;
+
+	long initial = get_splitlock_state();
+	if (initial <= 0)
+		return 1;
+
+	/* Start gamemode */
+	gamemode_request_start();
+
+	/* Verify the mitigation is disabled */
+	long current = get_splitlock_state();
+	if (current != 0) {
+		LOG_ERROR("Split lock mitigation was not set to 0 (was actually %ld)!\n", current);
+		gamemode_request_end();
+		return -1;
+	}
+
+	/* End gamemode */
+	gamemode_request_end();
+
+	/* Verify the mitigation has been set back */
+	current = get_splitlock_state();
+	if (current != initial) {
+		LOG_ERROR("Split lock mitigation was not set back to %ld (was actually %ld)!\n",
+		          initial,
+		          current);
 		return -1;
 	}
 
@@ -980,6 +1017,24 @@ static int game_mode_run_feature_tests(struct GameModeConfig *config)
 			LOG_MSG("    -- You may need to add your user to the gamemode group:");
 			LOG_MSG("    -- $ sudo usermod -aG gamemode $(whoami)");
 			// If available, setting the platform profile should work
+			status = -1;
+		}
+	}
+
+	/* Does the split lock mitigation get disabled? */
+	{
+		LOG_MSG("::: Verifying split lock mitigation setting\n");
+
+		int splitlockstatus = run_splitlock_tests(config);
+
+		if (splitlockstatus == 1)
+			LOG_MSG("::: Passed (split lock mitigation unsupported, off or not configured)\n");
+		else if (splitlockstatus == 0)
+			LOG_MSG("::: Passed\n");
+		else {
+			LOG_MSG("::: Failed!\n");
+			LOG_MSG("    -- You may need to add your user to the gamemode group:");
+			LOG_MSG("    -- $ sudo usermod -aG gamemode $(whoami)");
 			status = -1;
 		}
 	}
