@@ -236,14 +236,12 @@ static int game_mode_disable_splitlock(GameModeContext *self, bool disable)
 	if (!config_get_disable_splitlock(self->config))
 		return 0;
 
-	long value_num = self->initial_split_lock_mitigate;
+	/* Nothing to change or restore if the mitigation was already off or its state is unknown */
+	if (self->initial_split_lock_mitigate <= 0)
+		return 0;
+
+	long value_num = disable ? 0 : self->initial_split_lock_mitigate;
 	char value_str[40];
-
-	if (disable && value_num == 0)
-		return 0;
-
-	if (value_num == -1)
-		return 0;
 
 	sprintf(value_str, "%ld", value_num);
 
