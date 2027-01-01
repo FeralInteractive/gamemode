@@ -74,12 +74,41 @@ static void clean_up(void)
 }
 
 /**
+ * Retrieve the authenticated PID of the D-Bus message sender.
+ *
+ * Returns 0 on success and stores the PID in *pid_out, or a negative errno on failure.
+ */
+static int get_sender_pid(sd_bus_message *m, pid_t *pid_out)
+{
+	sd_bus_creds *creds = NULL;
+	pid_t pid = 0;
+
+	int ret = sd_bus_query_sender_creds(m, SD_BUS_CREDS_PID, &creds);
+	if (ret < 0) {
+		LOG_ERROR("Failed to query sender credentials: %s\n", strerror(-ret));
+		return ret;
+	}
+
+	ret = sd_bus_creds_get_pid(creds, &pid);
+	sd_bus_creds_unref(creds);
+	if (ret < 0 || pid <= 0) {
+		LOG_ERROR("Failed to get sender PID from credentials: %s\n",
+		          ret < 0 ? strerror(-ret) : "invalid PID");
+		return ret < 0 ? ret : -EINVAL;
+	}
+
+	*pid_out = pid;
+	return 0;
+}
+
+/**
  * Handles the RegisterGame D-BUS Method
  */
 static int method_register_game(sd_bus_message *m, void *userdata,
                                 __attribute__((unused)) sd_bus_error *ret_error)
 {
 	int pid = 0;
+	pid_t sender_pid = 0;
 	GameModeContext *context = userdata;
 
 	int ret = sd_bus_message_read(m, "i", &pid);
@@ -88,7 +117,11 @@ static int method_register_game(sd_bus_message *m, void *userdata,
 		return ret;
 	}
 
-	int status = game_mode_context_register(context, (pid_t)pid, (pid_t)pid);
+	if (get_sender_pid(m, &sender_pid) < 0) {
+		return sd_bus_reply_method_return(m, "i", -2);
+	}
+
+	int status = game_mode_context_register(context, (pid_t)pid, sender_pid);
 
 	return sd_bus_reply_method_return(m, "i", status);
 }
@@ -100,6 +133,7 @@ static int method_unregister_game(sd_bus_message *m, void *userdata,
                                   __attribute__((unused)) sd_bus_error *ret_error)
 {
 	int pid = 0;
+	pid_t sender_pid = 0;
 	GameModeContext *context = userdata;
 
 	int ret = sd_bus_message_read(m, "i", &pid);
@@ -108,7 +142,11 @@ static int method_unregister_game(sd_bus_message *m, void *userdata,
 		return ret;
 	}
 
-	int status = game_mode_context_unregister(context, (pid_t)pid, (pid_t)pid);
+	if (get_sender_pid(m, &sender_pid) < 0) {
+		return sd_bus_reply_method_return(m, "i", -2);
+	}
+
+	int status = game_mode_context_unregister(context, (pid_t)pid, sender_pid);
 
 	return sd_bus_reply_method_return(m, "i", status);
 }
@@ -120,6 +158,7 @@ static int method_query_status(sd_bus_message *m, void *userdata,
                                __attribute__((unused)) sd_bus_error *ret_error)
 {
 	int pid = 0;
+	pid_t sender_pid = 0;
 	GameModeContext *context = userdata;
 
 	int ret = sd_bus_message_read(m, "i", &pid);
@@ -128,7 +167,11 @@ static int method_query_status(sd_bus_message *m, void *userdata,
 		return ret;
 	}
 
-	int status = game_mode_context_query_status(context, (pid_t)pid, (pid_t)pid);
+	if (get_sender_pid(m, &sender_pid) < 0) {
+		return sd_bus_reply_method_return(m, "i", -2);
+	}
+
+	int status = game_mode_context_query_status(context, (pid_t)pid, sender_pid);
 
 	return sd_bus_reply_method_return(m, "i", status);
 }
@@ -140,6 +183,7 @@ static int method_restart_gamemode(sd_bus_message *m, void *userdata,
                                    __attribute__((unused)) sd_bus_error *ret_error)
 {
 	int pid = 0;
+	pid_t sender_pid = 0;
 	GameModeContext *context = userdata;
 
 	int ret = sd_bus_message_read(m, "i", &pid);
@@ -148,7 +192,11 @@ static int method_restart_gamemode(sd_bus_message *m, void *userdata,
 		return ret;
 	}
 
-	int status = game_mode_context_restart(context, (pid_t)pid, (pid_t)pid);
+	if (get_sender_pid(m, &sender_pid) < 0) {
+		return sd_bus_reply_method_return(m, "i", -2);
+	}
+
+	int status = game_mode_context_restart(context, (pid_t)pid, sender_pid);
 
 	return sd_bus_reply_method_return(m, "i", status);
 }
@@ -161,6 +209,7 @@ static int method_register_game_by_pid(sd_bus_message *m, void *userdata,
 {
 	int callerpid = 0;
 	int gamepid = 0;
+	pid_t sender_pid = 0;
 	GameModeContext *context = userdata;
 
 	int ret = sd_bus_message_read(m, "ii", &callerpid, &gamepid);
@@ -169,7 +218,17 @@ static int method_register_game_by_pid(sd_bus_message *m, void *userdata,
 		return ret;
 	}
 
-	int reply = game_mode_context_register(context, (pid_t)gamepid, (pid_t)callerpid);
+	if (get_sender_pid(m, &sender_pid) < 0) {
+		return sd_bus_reply_method_return(m, "i", -2);
+	}
+
+	if ((pid_t)callerpid != sender_pid) {
+		LOG_MSG("Caller PID [%d] does not match bus sender PID [%d], authorizing sender PID\n",
+		        callerpid,
+		        (int)sender_pid);
+	}
+
+	int reply = game_mode_context_register(context, (pid_t)gamepid, sender_pid);
 
 	return sd_bus_reply_method_return(m, "i", reply);
 }
@@ -182,6 +241,7 @@ static int method_unregister_game_by_pid(sd_bus_message *m, void *userdata,
 {
 	int callerpid = 0;
 	int gamepid = 0;
+	pid_t sender_pid = 0;
 	GameModeContext *context = userdata;
 
 	int ret = sd_bus_message_read(m, "ii", &callerpid, &gamepid);
@@ -190,7 +250,17 @@ static int method_unregister_game_by_pid(sd_bus_message *m, void *userdata,
 		return ret;
 	}
 
-	int reply = game_mode_context_unregister(context, (pid_t)gamepid, (pid_t)callerpid);
+	if (get_sender_pid(m, &sender_pid) < 0) {
+		return sd_bus_reply_method_return(m, "i", -2);
+	}
+
+	if ((pid_t)callerpid != sender_pid) {
+		LOG_MSG("Caller PID [%d] does not match bus sender PID [%d], authorizing sender PID\n",
+		        callerpid,
+		        (int)sender_pid);
+	}
+
+	int reply = game_mode_context_unregister(context, (pid_t)gamepid, sender_pid);
 
 	return sd_bus_reply_method_return(m, "i", reply);
 }
@@ -203,6 +273,7 @@ static int method_query_status_by_pid(sd_bus_message *m, void *userdata,
 {
 	int callerpid = 0;
 	int gamepid = 0;
+	pid_t sender_pid = 0;
 	GameModeContext *context = userdata;
 
 	int ret = sd_bus_message_read(m, "ii", &callerpid, &gamepid);
@@ -210,8 +281,13 @@ static int method_query_status_by_pid(sd_bus_message *m, void *userdata,
 		LOG_ERROR("Failed to parse input parameters: %s\n", strerror(-ret));
 		return ret;
 	}
+	(void)callerpid;
 
-	int status = game_mode_context_query_status(context, (pid_t)gamepid, (pid_t)callerpid);
+	if (get_sender_pid(m, &sender_pid) < 0) {
+		return sd_bus_reply_method_return(m, "i", -2);
+	}
+
+	int status = game_mode_context_query_status(context, (pid_t)gamepid, sender_pid);
 
 	return sd_bus_reply_method_return(m, "i", status);
 }
@@ -224,6 +300,7 @@ static int method_register_game_by_pidfd(sd_bus_message *m, void *userdata,
 {
 	int fds[2] = { -1, -1 };
 	pid_t pids[2] = { 0, 0 };
+	pid_t sender_pid = 0;
 	GameModeContext *context = userdata;
 
 	int ret = sd_bus_message_read(m, "hh", &fds[0], &fds[1]);
@@ -232,12 +309,22 @@ static int method_register_game_by_pidfd(sd_bus_message *m, void *userdata,
 		return ret;
 	}
 
+	if (get_sender_pid(m, &sender_pid) < 0) {
+		return sd_bus_reply_method_return(m, "i", -2);
+	}
+
 	int reply = pidfds_to_pids(fds, pids, 2);
 
-	if (reply == 2)
-		reply = game_mode_context_register(context, pids[0], pids[1]);
-	else
+	if (reply == 2) {
+		if (pids[1] != sender_pid) {
+			LOG_MSG("Caller PID [%d] does not match bus sender PID [%d], authorizing sender PID\n",
+			        (int)pids[1],
+			        (int)sender_pid);
+		}
+		reply = game_mode_context_register(context, pids[0], sender_pid);
+	} else {
 		reply = -1;
+	}
 
 	return sd_bus_reply_method_return(m, "i", reply);
 }
@@ -250,6 +337,7 @@ static int method_unregister_game_by_pidfd(sd_bus_message *m, void *userdata,
 {
 	int fds[2] = { -1, -1 };
 	pid_t pids[2] = { 0, 0 };
+	pid_t sender_pid = 0;
 	GameModeContext *context = userdata;
 
 	int ret = sd_bus_message_read(m, "hh", &fds[0], &fds[1]);
@@ -258,12 +346,22 @@ static int method_unregister_game_by_pidfd(sd_bus_message *m, void *userdata,
 		return ret;
 	}
 
+	if (get_sender_pid(m, &sender_pid) < 0) {
+		return sd_bus_reply_method_return(m, "i", -2);
+	}
+
 	int reply = pidfds_to_pids(fds, pids, 2);
 
-	if (reply == 2)
-		reply = game_mode_context_unregister(context, pids[0], pids[1]);
-	else
+	if (reply == 2) {
+		if (pids[1] != sender_pid) {
+			LOG_MSG("Caller PID [%d] does not match bus sender PID [%d], authorizing sender PID\n",
+			        (int)pids[1],
+			        (int)sender_pid);
+		}
+		reply = game_mode_context_unregister(context, pids[0], sender_pid);
+	} else {
 		reply = -1;
+	}
 
 	return sd_bus_reply_method_return(m, "i", reply);
 }
@@ -276,6 +374,7 @@ static int method_query_status_by_pidfd(sd_bus_message *m, void *userdata,
 {
 	int fds[2] = { -1, -1 };
 	pid_t pids[2] = { 0, 0 };
+	pid_t sender_pid = 0;
 	GameModeContext *context = userdata;
 
 	int ret = sd_bus_message_read(m, "hh", &fds[0], &fds[1]);
@@ -284,12 +383,17 @@ static int method_query_status_by_pidfd(sd_bus_message *m, void *userdata,
 		return ret;
 	}
 
+	if (get_sender_pid(m, &sender_pid) < 0) {
+		return sd_bus_reply_method_return(m, "i", -2);
+	}
+
 	int reply = pidfds_to_pids(fds, pids, 2);
 
-	if (reply == 2)
-		reply = game_mode_context_query_status(context, pids[0], pids[1]);
-	else
+	if (reply == 2) {
+		reply = game_mode_context_query_status(context, pids[0], sender_pid);
+	} else {
 		reply = -1;
+	}
 
 	return sd_bus_reply_method_return(m, "i", reply);
 }
