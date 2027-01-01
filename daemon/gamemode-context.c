@@ -364,7 +364,7 @@ static int game_mode_set_governor(GameModeContext *self, enum GameModeGovernor g
 		return 0;
 	}
 
-	char *gov_str = NULL;
+	const char *gov_str = NULL;
 	char gov_config_str[CONFIG_VALUE_MAX] = { 0 };
 	switch (gov) {
 	case GAME_MODE_GOVERNOR_DEFAULT:
@@ -379,7 +379,9 @@ static int game_mode_set_governor(GameModeContext *self, enum GameModeGovernor g
 
 	case GAME_MODE_GOVERNOR_IGPU_DESIRED:
 		config_get_igpu_desired_governor(self->config, gov_config_str);
-		gov_str = gov_config_str[0] != '\0' ? gov_config_str : "powersave";
+		gov_str = gov_config_str[0] != '\0' ? gov_config_str : get_default_igpu_governor();
+		if (!gov_str)
+			return 0;
 		break;
 
 	default:
