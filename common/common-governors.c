@@ -151,3 +151,52 @@ const char *get_gov_state(void)
 
 	return governor;
 }
+
+const char *get_default_igpu_governor(void)
+{
+	static const char *const candidates[] = { "schedutil", "ondemand", "conservative" };
+	static const char cpufreq_driver[] = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver";
+	static const char cpufreq_governors[] =
+	    "/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors";
+
+	FILE *f = fopen(cpufreq_driver, "r");
+	if (!f)
+		return NULL;
+
+	char driver[64];
+	bool have_driver = fscanf(f, "%63s", driver) == 1;
+	fclose(f);
+	if (!have_driver)
+		return NULL;
+
+	/* Active intel_pstate supplies its own dynamic powersave governor. */
+	if (strcmp(driver, "intel_pstate") == 0)
+		return "powersave";
+
+	f = fopen(cpufreq_governors, "r");
+	if (!f)
+		return NULL;
+
+	char *governors = NULL;
+	size_t capacity = 0;
+	ssize_t length = getline(&governors, &capacity, f);
+	fclose(f);
+
+	const char *selected = NULL;
+	if (length > 0) {
+		size_t best = sizeof(candidates) / sizeof(candidates[0]);
+		char *saveptr = NULL;
+		for (char *name = strtok_r(governors, " \t\n", &saveptr); name && best > 0;
+		     name = strtok_r(NULL, " \t\n", &saveptr)) {
+			for (size_t i = 0; i < best; i++) {
+				if (strcmp(name, candidates[i]) == 0) {
+					selected = candidates[i];
+					best = i;
+					break;
+				}
+			}
+		}
+	}
+	free(governors);
+	return selected;
+}

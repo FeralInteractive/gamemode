@@ -45,3 +45,8 @@ int fetch_governors(char governors[MAX_GOVERNORS][MAX_GOVERNOR_LENGTH]);
  * Get the current governor state
  */
 const char *get_gov_state(void);
+
+/**
+ * Return the default iGPU governor for CPU0's scaling driver, or NULL if unavailable.
+ */
+const char *get_default_igpu_governor(void);
